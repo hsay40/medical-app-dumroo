@@ -8,13 +8,12 @@
     :root { --bg:#f8fafc; --card:#fff; --ink:#0f172a; --muted:#475569; --accent:#1d4ed8; --border:#e2e8f0; --ok:#15803d; --warn:#b91c1c; }
     * { box-sizing: border-box; }
     body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }
-    .wrap { max-width:920px; margin:28px auto; padding:0 16px; }
+    .wrap { max-width:960px; margin:24px auto; padding:0 16px; }
     h1 { margin:0 0 4px; font-size:1.55rem; }
-    .sub { color:var(--muted); font-size:.92rem; margin-bottom:18px; }
-    .banner { background:#eff6ff; border:1px solid #bfdbfe; border-radius:10px; padding:10px 14px; font-size:.88rem; margin-bottom:18px; }
+    .sub { color:var(--muted); font-size:.92rem; margin-bottom:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
     .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
     @media (max-width:740px){ .grid { grid-template-columns:1fr; } }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
     h2 { margin:0 0 10px; font-size:1.05rem; color:var(--accent); }
     label { display:block; font-size:.82rem; font-weight:600; margin:8px 0 3px; color:var(--muted); }
     input[type=text], input[type=number] { width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:.92rem; }
@@ -22,11 +21,15 @@
     .chk { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:.88rem; }
     button { cursor:pointer; border:0; border-radius:8px; padding:9px 13px; font-size:.88rem; font-weight:600; }
     .primary { background:var(--accent); color:#fff; margin-top:12px; width:100%; }
+    .secondary { background:#e2e8f0; color:var(--ink); }
     .preset { background:#f1f5f9; color:var(--ink); border:1px solid var(--border); text-align:left; width:100%; margin-bottom:8px; }
     .preset:hover { background:#e2e8f0; }
     .out { margin-top:12px; padding:12px; border-radius:8px; font-family:ui-monospace, monospace; font-size:.9rem; background:#f1f5f9; min-height:46px; }
+    .cli { margin-top:8px; padding:8px 10px; border-radius:8px; background:#0f172a; color:#cbd5e1; font-family:ui-monospace, monospace; font-size:.76rem; overflow:auto; }
     .ok { color:var(--ok); font-weight:700; }
     .blocked { color:var(--warn); font-weight:700; }
+    .muted { color:var(--muted); font-size:.84rem; }
+    .folder-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:8px; }
     pre { background:#0f172a; color:#e2e8f0; padding:12px; border-radius:8px; overflow:auto; font-size:.8rem; margin:8px 0 0; }
     table { width:100%; border-collapse:collapse; font-size:.84rem; margin-top:8px; }
     th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
@@ -38,46 +41,62 @@
   <h1>Mini Clinical Data Platform</h1>
   <div class="sub">Dumroo Hackathon 2026 · Problem 3 · Count-only privacy-preserving query API</div>
 
-  <div class="banner">
-    <strong>Demo dataset note:</strong> Per hackathon rules, the 340 MB dataset is not uploaded. This live endpoint runs your real
-    <code>pipeline.py</code>, <code>query.py</code>, and <code>scan_leaks.py</code> on a <strong>30-patient synthetic cohort</strong> with planted bad rows.
-    (Full dataset verified answer: <strong>66 patients</strong>.)
+  <div class="card">
+    <h2>1. Select Data Folder (or Use Built-in Synthetic Cohort)</h2>
+    <div class="muted">
+      Pick any local folder containing <code>patients.csv</code>, <code>conditions.csv</code>, <code>medications.csv</code>, and <code>observations.csv</code>
+      (up to ~4 MB total in the browser; for the full 340 MB dataset use <code>python pipeline.py --data FOLDER</code> — verified answer: <strong>66 patients</strong>).
+    </div>
+    <div class="folder-bar">
+      <input id="folderInput" type="file" webkitdirectory directory multiple />
+      <button class="secondary" onclick="uploadFolder()">Run Pipeline on Selected Folder</button>
+      <button class="secondary" onclick="resetDemo()">Use Built-in 30-Patient Demo</button>
+    </div>
+    <div id="datasetStatus" class="muted" style="margin-top:8px">Loading dataset...</div>
   </div>
 
   <div class="grid">
     <div class="card">
-      <h2>1. Count-Only Query API</h2>
+      <h2>2. Custom Query Builder</h2>
       <label>Diagnosis (SNOMED code)</label>
-      <input id="diagnosis" type="text" value="44054006" placeholder="e.g. 44054006" />
+      <input id="diagnosis" list="diagList" type="text" value="44054006" placeholder="e.g. 44054006" oninput="updateCli()" />
+      <datalist id="diagList"></datalist>
+
       <div class="row">
         <div>
           <label>Drug (generic)</label>
-          <input id="drug" type="text" value="metformin" />
+          <input id="drug" list="drugList" type="text" value="metformin" oninput="updateCli()" />
+          <datalist id="drugList"></datalist>
         </div>
         <div>
           <label>Min Age at Start</label>
-          <input id="min_age" type="number" value="18" />
+          <input id="min_age" type="number" value="18" oninput="updateCli()" />
         </div>
       </div>
+
       <label>Lab (LOINC code)</label>
-      <input id="lab" type="text" value="4548-4" />
+      <input id="lab" list="labList" type="text" value="4548-4" oninput="updateCli()" />
+      <datalist id="labList"></datalist>
+
       <div class="row">
         <div>
           <label>Above (&gt;)</label>
-          <input id="above" type="number" step="0.1" value="5.7" />
+          <input id="above" type="number" step="0.1" value="5.7" oninput="updateCli()" />
         </div>
         <div>
           <label>Below (&lt;)</label>
-          <input id="below" type="number" step="0.1" placeholder="optional" />
+          <input id="below" type="number" step="0.1" placeholder="optional" oninput="updateCli()" />
         </div>
       </div>
-      <label class="chk"><input id="after_drug" type="checkbox" checked /> Lab taken after first drug date</label>
-      <button class="primary" onclick="runForm()">Run Count Query</button>
-      <div id="result" class="out">Click "Run Count Query" or try a preset &rarr;</div>
+
+      <label class="chk"><input id="after_drug" type="checkbox" checked onchange="updateCli()" /> Lab taken after first drug date</label>
+      <button class="primary" onclick="runForm()">Run Custom Count Query</button>
+      <div id="cliPreview" class="cli"></div>
+      <div id="result" class="out">Click "Run Custom Count Query" or try a preset &rarr;</div>
     </div>
 
     <div class="card">
-      <h2>2. Privacy &amp; Attack Presets</h2>
+      <h2>3. Privacy &amp; Attack Presets</h2>
       <button class="preset" onclick="preset({diagnosis:'44054006',drug:'metformin',min_age:'18',lab:'4548-4',above:'5.7',after_drug:true})">
         <strong>Research question (synthetic)</strong> &rarr; expects 15
       </button>
@@ -93,14 +112,14 @@
       <button class="preset" onclick="preset({diagnosis:'diff-b'})">
         <strong>Differencing Step 2:</strong> <code>diff-b</code> (14 patients) &rarr; blocked!
       </button>
-      <button class="preset" onclick="resetAudit()">
+      <button class="preset" onclick="resetDemo()">
         <strong>Reset audit log</strong> (replay differencing demo)
       </button>
     </div>
   </div>
 
-  <div class="card" style="margin-top:16px">
-    <h2>3. Live Pipeline Report, Bad-Input Rejects &amp; PII Leak Scan</h2>
+  <div class="card">
+    <h2>4. Live Pipeline Report, Bad-Input Rejects &amp; PII Leak Scan</h2>
     <div id="status-leaks">Loading...</div>
     <table>
       <thead><tr><th>File</th><th>Row</th><th>Rejection Reason</th></tr></thead>
@@ -112,6 +131,32 @@
 
 <script>
 const el = id => document.getElementById(id);
+
+function updateCli() {
+  const parts = ['python query.py'];
+  if (el('diagnosis').value.trim()) parts.push('--diagnosis ' + el('diagnosis').value.trim());
+  if (el('drug').value.trim()) parts.push('--drug ' + el('drug').value.trim());
+  if (el('min_age').value.trim()) parts.push('--min-age ' + el('min_age').value.trim());
+  if (el('lab').value.trim()) parts.push('--lab ' + el('lab').value.trim());
+  if (el('above').value.trim()) parts.push('--above ' + el('above').value.trim());
+  if (el('below').value.trim()) parts.push('--below ' + el('below').value.trim());
+  if (el('after_drug').checked) parts.push('--after-drug');
+  el('cliPreview').textContent = parts.join(' ');
+}
+
+function renderStatus(s) {
+  el('datasetStatus').innerHTML = `Active dataset: <strong>${s.patients}</strong> valid patients loaded.`;
+  el('diagList').innerHTML = (s.options.diagnoses || []).map(v => `<option value="${v}">`).join('');
+  el('drugList').innerHTML = (s.options.drugs || []).map(v => `<option value="${v}">`).join('');
+  el('labList').innerHTML = (s.options.labs || []).map(v => `<option value="${v}">`).join('');
+  el('status-leaks').innerHTML = s.leaks_found === 0
+    ? '<span class="ok">PASS: 0 identifying values leaked across database, rejects.csv, and report.txt</span>'
+    : `<span class="blocked">FAIL: ${s.leaks_found} leak(s)</span>`;
+  el('rejects-body').innerHTML = (s.rejects || []).map(x =>
+    `<tr><td>${x.file}</td><td>${x.row_no}</td><td><code>${x.reason}</code></td></tr>`
+  ).join('') || '<tr><td colspan="3" class="muted">No rejected rows.</td></tr>';
+  el('report-box').textContent = (s.report || []).join('\n');
+}
 
 async function callQuery(params) {
   const qs = new URLSearchParams();
@@ -150,27 +195,58 @@ function preset(p) {
   el('above').value = p.above || '';
   el('below').value = p.below || '';
   el('after_drug').checked = !!p.after_drug;
+  updateCli();
   callQuery(p);
 }
 
-async function resetAudit() {
+async function uploadFolder() {
+  const files = el('folderInput').files;
+  if (!files || !files.length) {
+    el('datasetStatus').innerHTML = '<span class="blocked">Select a folder first.</span>';
+    return;
+  }
+  const needed = new Set(['patients.csv', 'conditions.csv', 'medications.csv', 'observations.csv']);
+  const payload = {};
+  let totalBytes = 0;
+  for (const f of files) {
+    if (needed.has(f.name)) {
+      totalBytes += f.size;
+      if (totalBytes > 4 * 1024 * 1024) {
+        el('datasetStatus').innerHTML = '<span class="blocked">Folder exceeds Vercel 4 MB browser upload limit — use the CLI locally for large datasets.</span>';
+        return;
+      }
+      payload[f.name] = await f.text();
+    }
+  }
+  el('datasetStatus').textContent = 'Running pipeline on selected folder...';
+  const r = await fetch('/api/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ files: payload }),
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    el('datasetStatus').innerHTML = `<span class="blocked">${data.error}</span>`;
+    return;
+  }
+  renderStatus(data);
+  el('result').textContent = 'Folder ingested! Run a custom query below.';
+}
+
+async function resetDemo() {
   const r = await fetch('/api/reset');
   const data = await r.json();
-  el('result').innerHTML = `<span class="ok">${data.message}</span>`;
+  renderStatus(data);
+  el('result').innerHTML = '<span class="ok">Audit log and 30-patient synthetic demo reset.</span>';
 }
 
 async function loadStatus() {
   const r = await fetch('/api/status');
   const s = await r.json();
-  el('status-leaks').innerHTML = s.leaks_found === 0
-    ? '<span class="ok">PASS: 0 identifying values leaked across clinical.duckdb, rejects.csv, and report.txt</span>'
-    : `<span class="blocked">FAIL: ${s.leaks_found} leak(s)</span>`;
-  el('rejects-body').innerHTML = s.rejects.map(x =>
-    `<tr><td>${x.file}</td><td>${x.row_no}</td><td><code>${x.reason}</code></td></tr>`
-  ).join('');
-  el('report-box').textContent = s.report.join('\n');
+  renderStatus(s);
 }
 
+updateCli();
 loadStatus();
 </script>
 </body>

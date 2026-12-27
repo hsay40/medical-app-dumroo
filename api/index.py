@@ -1,5 +1,6 @@
 """Zero-dependency Vercel serverless API (stdlib sqlite3 + csv) mirroring pipeline.py, query.py, and scan_leaks.py."""
 import csv, hashlib, hmac, json, math, os, re, sqlite3, tempfile
+from contextlib import closing
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -264,7 +265,7 @@ def _run_pipeline(data_dir):
             obs_final.append((row["PATIENT"].strip(), c, num, unit, dt))
 
     # Write clean SQLite store
-    with sqlite3.connect(DB_PATH) as db:
+    with closing(sqlite3.connect(DB_PATH)) as db:
         db.execute("CREATE TABLE patients(pid TEXT, gender TEXT, race TEXT, ethnicity TEXT, birth_date TEXT, death_date TEXT)")
         db.execute("CREATE TABLE conditions(pid TEXT, code TEXT, start_date TEXT, stop_date TEXT)")
         db.execute("CREATE TABLE medications(pid TEXT, code TEXT, ingredient TEXT, start_date TEXT, stop_date TEXT, age_at_start INTEGER)")
@@ -296,6 +297,7 @@ def _run_pipeline(data_dir):
             shift = timedelta(days=_offset_days(pid))
             db.execute("INSERT INTO observations VALUES (?,?,?,?,?)",
                        (_pseudo(pid), c, num, unit, (dt + shift).isoformat()))
+        db.commit()
 
     with open(OUT_DIR / "rejects.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -338,7 +340,7 @@ def _scan_leaks():
                 if len(v) >= 4:
                     names.add(v)
     leaks = 0
-    with sqlite3.connect(DB_PATH) as db:
+    with closing(sqlite3.connect(DB_PATH)) as db:
         for (tbl,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
             cols = [r[1] for r in db.execute(f"PRAGMA table_info({tbl})").fetchall()]
             for col in cols:
@@ -363,7 +365,7 @@ def get_status():
     report = (OUT_DIR / "report.txt").read_text(encoding="utf-8").splitlines()
     with open(OUT_DIR / "rejects.csv", newline="", encoding="utf-8") as f:
         rejects = [{"file": r["file"], "row_no": int(r["row_no"]), "reason": r["reason"]} for r in csv.DictReader(f)]
-    with sqlite3.connect(DB_PATH) as db:
+    with closing(sqlite3.connect(DB_PATH)) as db:
         diags = [r[0] for r in db.execute("SELECT DISTINCT code FROM conditions ORDER BY code LIMIT 25").fetchall()]
         drugs = [r[0] for r in db.execute("SELECT DISTINCT ingredient FROM medications ORDER BY ingredient LIMIT 25").fetchall()]
         labs = [r[0] for r in db.execute("SELECT DISTINCT code FROM observations ORDER BY code LIMIT 25").fetchall()]
@@ -418,7 +420,7 @@ def run_query(params):
         sql += f" AND EXISTS (SELECT 1 FROM observations o WHERE {test})"
         args += vals
 
-    with sqlite3.connect(DB_PATH) as db:
+    with closing(sqlite3.connect(DB_PATH)) as db:
         rows = db.execute(f"SELECT DISTINCT pid FROM ({sql})", args).fetchall()
         total = db.execute("SELECT count(*) FROM patients").fetchone()[0]
 

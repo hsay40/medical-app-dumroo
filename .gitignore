@@ -1,0 +1,12 @@
+# Secrets and generated outputs (never submit)
+.secret
+out/
+__pycache__/
+*.pyc
+*.duckdb
+*.duckdb.wal
+*.audit.json
+
+# Raw clinical data (never submit)
+*.csv
+coherent-clinical-data-csv/

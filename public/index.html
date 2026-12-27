@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Mini Clinical Data Platform — Live Demo</title>
+  <title>Mini Clinical Data Platform — Zero-Upload Web App</title>
   <style>
     :root { --bg:#f8fafc; --card:#fff; --ink:#0f172a; --muted:#475569; --accent:#1d4ed8; --border:#e2e8f0; --ok:#15803d; --warn:#b91c1c; }
     * { box-sizing: border-box; }
@@ -39,20 +39,20 @@
 <body>
 <div class="wrap">
   <h1>Mini Clinical Data Platform</h1>
-  <div class="sub">Dumroo Hackathon 2026 · Problem 3 · Count-only privacy-preserving query API</div>
+  <div class="sub">Dumroo Hackathon 2026 · Problem 3 · 100% Client-Side Processing (Zero Upload)</div>
 
   <div class="card">
-    <h2>1. Select Data Folder (or Use Built-in Synthetic Cohort)</h2>
+    <h2>1. Select Local Data Folder (Processed Locally — 0 Bytes Uploaded)</h2>
     <div class="muted">
       Pick any local folder containing <code>patients.csv</code>, <code>conditions.csv</code>, <code>medications.csv</code>, and <code>observations.csv</code>
-      (up to ~4 MB total in the browser; for the full 340 MB dataset use <code>python pipeline.py --data FOLDER</code> — verified answer: <strong>66 patients</strong>).
+      (including the full 340 MB dataset). Everything streams directly inside your browser — no files are uploaded to Vercel.
     </div>
     <div class="folder-bar">
       <input id="folderInput" type="file" webkitdirectory directory multiple />
-      <button class="secondary" onclick="uploadFolder()">Run Pipeline on Selected Folder</button>
-      <button class="secondary" onclick="resetDemo()">Use Built-in 30-Patient Demo</button>
+      <button class="secondary" onclick="runSelectedFolder()">Load Selected Folder Locally</button>
+      <button class="secondary" onclick="loadBuiltInDemo()">Use Built-in 30-Patient Demo</button>
     </div>
-    <div id="datasetStatus" class="muted" style="margin-top:8px">Loading dataset...</div>
+    <div id="datasetStatus" class="muted" style="margin-top:8px">Initializing...</div>
   </div>
 
   <div class="grid">
@@ -98,7 +98,7 @@
     <div class="card">
       <h2>3. Privacy &amp; Attack Presets</h2>
       <button class="preset" onclick="preset({diagnosis:'44054006',drug:'metformin',min_age:'18',lab:'4548-4',above:'5.7',after_drug:true})">
-        <strong>Research question (synthetic)</strong> &rarr; expects 15
+        <strong>Research question</strong> &rarr; 15 (demo) / 66 (full dataset)
       </button>
       <button class="preset" onclick="preset({diagnosis:'rare-code'})">
         <strong>Single-patient query</strong> (<code>rare-code</code>, n=1) &rarr; small-cell refusal
@@ -112,7 +112,7 @@
       <button class="preset" onclick="preset({diagnosis:'diff-b'})">
         <strong>Differencing Step 2:</strong> <code>diff-b</code> (14 patients) &rarr; blocked!
       </button>
-      <button class="preset" onclick="resetDemo()">
+      <button class="preset" onclick="resetAudit()">
         <strong>Reset audit log</strong> (replay differencing demo)
       </button>
     </div>
@@ -131,6 +131,511 @@
 
 <script>
 const el = id => document.getElementById(id);
+const MIN_COUNT = 10;
+const REFUSED = 'refused: result could identify individuals';
+const REFUSED_DIFF = 'refused: query differs too little from an earlier query';
+
+let STORE = null;
+
+// --- Fast deterministic keyed hash (session secret) ---
+const SECRET = new Uint32Array(4);
+crypto.getRandomValues(SECRET);
+
+function hash64(str, salt = 0) {
+  let h1 = 0x811c9dc5 ^ SECRET[0] ^ salt;
+  let h2 = 0x9e3779b9 ^ SECRET[1] ^ (salt * 31);
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
+function pseudo(id) { return 'P-' + hash64('id:' + id, 1); }
+function offsetDays(id) { return (parseInt(hash64('shift:' + id, 2).slice(0, 8), 16) % 365) + 1; }
+
+// --- Date helpers (calendar days only, no timezone shift) ---
+function parseDay(s) {
+  if (!s) return null;
+  const t = s.trim().slice(0, 10);
+  let y, m, d;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(t)) {
+    [y, m, d] = t.split('-').map(Number);
+  } else if (/^\d{2}-\d{2}-\d{4}$/.test(t)) {
+    [d, m, y] = t.split('-').map(Number);
+  } else {
+    return null;
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return Math.floor(dt.getTime() / 86400000); // days since epoch
+}
+
+function daysToYMD(days) {
+  const dt = new Date(days * 86400000);
+  return [dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate()];
+}
+
+function ageYears(birthDays, atDays) {
+  const [by, bm, bd] = daysToYMD(birthDays);
+  const [ay, am, ad] = daysToYMD(atDays);
+  let age = ay - by;
+  if (am < bm || (am === bm && ad < bd)) age--;
+  return age;
+}
+
+const TODAY_DAYS = (() => {
+  const now = new Date();
+  return Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000);
+})();
+
+// --- Generic drug names ---
+function genericNames(desc) {
+  let text = (desc || '').toLowerCase().replace(/\[.*?\]/g, ' ');
+  text = text.replace(/\b\d+\s*(hr|day|actuat|ml)\b/g, ' ');
+  const out = [];
+  for (const part of text.split(' / ')) {
+    const clean = (' ' + part).split(/\s\d/)[0].replace(/^[\s{}()]+|[\s{}()]+$/g, '').replace(' hydrochloride', '');
+    if (clean) out.push(clean);
+  }
+  return out.length ? out : [text.trim()];
+}
+
+// --- RFC-4180 CSV line parser & streaming reader ---
+function parseCsvLine(line) {
+  const out = [];
+  let cur = '', inQ = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQ = false;
+      } else cur += ch;
+    } else {
+      if (ch === '"') inQ = true;
+      else if (ch === ',') { out.push(cur); cur = ''; }
+      else cur += ch;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+async function streamCsv(file, onHeader, onRow) {
+  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '', lineNo = 0, headers = null;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      let line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (!line && lineNo === 0) continue;
+      if (!headers) {
+        headers = parseCsvLine(line).map(h => h.replace(/^\uFEFF/, '').trim());
+        onHeader(headers);
+      } else if (line.length > 0) {
+        lineNo++;
+        onRow(lineNo, line, parseCsvLine(line));
+      }
+    }
+  }
+  if (buf.length > 0) {
+    let line = buf.endsWith('\r') ? buf.slice(0, -1) : buf;
+    if (!headers) {
+      headers = parseCsvLine(line).map(h => h.replace(/^\uFEFF/, '').trim());
+      onHeader(headers);
+    } else if (line.length > 0) {
+      lineNo++;
+      onRow(lineNo, line, parseCsvLine(line));
+    }
+  }
+  return lineNo;
+}
+
+// --- Full pipeline in browser ---
+async function ingestFiles(fileMap) {
+  const REQUIRED = {
+    patients: ['Id', 'BIRTHDATE', 'DEATHDATE', 'GENDER', 'RACE', 'ETHNICITY'],
+    conditions: ['START', 'STOP', 'PATIENT', 'CODE'],
+    medications: ['START', 'STOP', 'PATIENT', 'CODE', 'DESCRIPTION'],
+    observations: ['DATE', 'PATIENT', 'CODE', 'VALUE', 'UNITS'],
+  };
+  for (const name of Object.keys(REQUIRED)) {
+    if (!fileMap[name + '.csv']) throw new Error(`Missing ${name}.csv in selected folder`);
+  }
+
+  const rejects = [];
+  const rawTotals = { patients: 0, conditions: 0, medications: 0, observations: 0 };
+  const keptCounts = { patients: 0, conditions: 0, medications: 0, observations: 0 };
+  const rawIds = new Set();
+  const rawNames = new Set();
+
+  // 1. Patients
+  el('datasetStatus').textContent = 'Reading patients.csv...';
+  const ptSeen = new Set();
+  const ptCandidates = [];
+  const idFreq = new Map();
+  let ptIdx = {};
+  rawTotals.patients = await streamCsv(fileMap['patients.csv'], (hdr) => {
+    for (const r of REQUIRED.patients) if (!hdr.includes(r)) throw new Error(`patients.csv missing ${r}`);
+    hdr.forEach((h, i) => ptIdx[h] = i);
+  }, (rowNo, rawLine, vals) => {
+    const key = hash64(rawLine, 9);
+    if (ptSeen.has(key)) { rejects.push(['patients', rowNo, 'exact_duplicate']); return; }
+    ptSeen.add(key);
+    const id = (vals[ptIdx.Id] || '').trim();
+    if (id) idFreq.set(id, (idFreq.get(id) || 0) + 1);
+    for (const col of ['Id', 'SSN', 'DRIVERS', 'PASSPORT', 'ADDRESS']) {
+      if (ptIdx[col] !== undefined) { const v = (vals[ptIdx[col]] || '').trim(); if (v.length >= 4) rawIds.add(v); }
+    }
+    for (const col of ['FIRST', 'LAST', 'MAIDEN']) {
+      if (ptIdx[col] !== undefined) { const v = (vals[ptIdx[col]] || '').trim(); if (v.length >= 4) rawNames.add(v); }
+    }
+    ptCandidates.push([rowNo, id, vals[ptIdx.BIRTHDATE], vals[ptIdx.DEATHDATE]]);
+  });
+
+  const validPatients = new Map(); // rawId -> { pid, birth, shift }
+  for (const [rowNo, id, bRaw, dRaw] of ptCandidates) {
+    const b = parseDay(bRaw);
+    const dStr = (dRaw || '').trim();
+    const d = dStr ? parseDay(dStr) : null;
+    if (!id) rejects.push(['patients', rowNo, 'blank_patient_id']);
+    else if (b === null || b > TODAY_DAYS) rejects.push(['patients', rowNo, 'bad_birthdate']);
+    else if (dStr && (d === null || d < b || d > TODAY_DAYS)) rejects.push(['patients', rowNo, 'bad_deathdate']);
+    else if (idFreq.get(id) > 1) rejects.push(['patients', rowNo, 'conflicting_patient_id']);
+    else validPatients.set(id, { pid: pseudo(id), birth: b, shift: offsetDays(id) });
+  }
+  keptCounts.patients = validPatients.size;
+
+  // 2. Conditions
+  el('datasetStatus').textContent = 'Reading conditions.csv...';
+  const condSeen = new Set();
+  const condByCode = new Map(); // code -> Set<pid>
+  let cIdx = {};
+  rawTotals.conditions = await streamCsv(fileMap['conditions.csv'], (hdr) => {
+    for (const r of REQUIRED.conditions) if (!hdr.includes(r)) throw new Error(`conditions.csv missing ${r}`);
+    hdr.forEach((h, i) => cIdx[h] = i);
+  }, (rowNo, rawLine, vals) => {
+    const key = hash64(rawLine, 10);
+    if (condSeen.has(key)) { rejects.push(['conditions', rowNo, 'exact_duplicate']); return; }
+    condSeen.add(key);
+    const pt = (vals[cIdx.PATIENT] || '').trim();
+    const code = (vals[cIdx.CODE] || '').trim();
+    const dt = parseDay(vals[cIdx.START]);
+    const stopStr = (vals[cIdx.STOP] || '').trim();
+    const stopDt = stopStr ? parseDay(stopStr) : null;
+    const p = validPatients.get(pt);
+    if (!p) rejects.push(['conditions', rowNo, 'unknown_patient']);
+    else if (!code) rejects.push(['conditions', rowNo, 'blank_code']);
+    else if (dt === null || dt > TODAY_DAYS) rejects.push(['conditions', rowNo, 'bad_date']);
+    else if (dt < p.birth) rejects.push(['conditions', rowNo, 'before_birth']);
+    else if (stopStr && (stopDt === null || stopDt < dt)) rejects.push(['conditions', rowNo, 'bad_stop_date']);
+    else {
+      keptCounts.conditions++;
+      let set = condByCode.get(code);
+      if (!set) { set = new Set(); condByCode.set(code, set); }
+      set.add(p.pid);
+    }
+  });
+
+  // 3. Medications
+  el('datasetStatus').textContent = 'Reading medications.csv...';
+  const medSeen = new Set();
+  const medByIng = new Map(); // ing -> Map<pid, { firstDate, minAge }>
+  let mIdx = {};
+  rawTotals.medications = await streamCsv(fileMap['medications.csv'], (hdr) => {
+    for (const r of REQUIRED.medications) if (!hdr.includes(r)) throw new Error(`medications.csv missing ${r}`);
+    hdr.forEach((h, i) => mIdx[h] = i);
+  }, (rowNo, rawLine, vals) => {
+    const key = hash64(rawLine, 11);
+    if (medSeen.has(key)) { rejects.push(['medications', rowNo, 'exact_duplicate']); return; }
+    medSeen.add(key);
+    const pt = (vals[mIdx.PATIENT] || '').trim();
+    const code = (vals[mIdx.CODE] || '').trim();
+    const dt = parseDay(vals[mIdx.START]);
+    const stopStr = (vals[mIdx.STOP] || '').trim();
+    const stopDt = stopStr ? parseDay(stopStr) : null;
+    const p = validPatients.get(pt);
+    if (!p) rejects.push(['medications', rowNo, 'unknown_patient']);
+    else if (!code) rejects.push(['medications', rowNo, 'blank_code']);
+    else if (dt === null || dt > TODAY_DAYS) rejects.push(['medications', rowNo, 'bad_date']);
+    else if (dt < p.birth) rejects.push(['medications', rowNo, 'before_birth']);
+    else if (stopStr && (stopDt === null || stopDt < dt)) rejects.push(['medications', rowNo, 'bad_stop_date']);
+    else {
+      keptCounts.medications++;
+      const shifted = dt + p.shift;
+      const ageS = Math.min(ageYears(p.birth, dt), 90);
+      for (const ing of genericNames(vals[mIdx.DESCRIPTION])) {
+        let m = medByIng.get(ing);
+        if (!m) { m = new Map(); medByIng.set(ing, m); }
+        const prev = m.get(p.pid);
+        if (!prev) m.set(p.pid, { firstDate: shifted, minAge: ageS });
+        else {
+          if (shifted < prev.firstDate) prev.firstDate = shifted;
+          if (ageS < prev.minAge) prev.minAge = ageS;
+        }
+      }
+    }
+  });
+
+  // 4. Observations (streamed in chunks)
+  el('datasetStatus').textContent = 'Reading observations.csv (streaming)...';
+  const obsSeen = new Set();
+  const obsStage = []; // [rowNo, pid, code, num, unit, shiftedDate]
+  const unitCounts = new Map(); // code -> Map<unit, count>
+  let oIdx = {}, converted = 0, respelled = 0, relabelled = 0, textRows = 0;
+
+  rawTotals.observations = await streamCsv(fileMap['observations.csv'], (hdr) => {
+    for (const r of REQUIRED.observations) if (!hdr.includes(r)) throw new Error(`observations.csv missing ${r}`);
+    hdr.forEach((h, i) => oIdx[h] = i);
+  }, (rowNo, rawLine, vals) => {
+    const key = hash64(rawLine, 12);
+    if (obsSeen.has(key)) { rejects.push(['observations', rowNo, 'exact_duplicate']); return; }
+    obsSeen.add(key);
+    const pt = (vals[oIdx.PATIENT] || '').trim();
+    const code = (vals[oIdx.CODE] || '').trim();
+    const dt = parseDay(vals[oIdx.DATE]);
+    const valStr = (vals[oIdx.VALUE] || '').trim();
+    let unit = (vals[oIdx.UNITS] || '').trim();
+    const p = validPatients.get(pt);
+    if (!p) { rejects.push(['observations', rowNo, 'unknown_patient']); return; }
+    if (!code) { rejects.push(['observations', rowNo, 'blank_code']); return; }
+    if (dt === null || dt > TODAY_DAYS) { rejects.push(['observations', rowNo, 'bad_date']); return; }
+    if (dt < p.birth) { rejects.push(['observations', rowNo, 'before_birth']); return; }
+    if (!valStr) { rejects.push(['observations', rowNo, 'blank_value']); return; }
+
+    let num = Number(valStr);
+    if (!Number.isFinite(num)) num = null;
+
+    if (code === '4548-4') {
+      if (unit === 'mmol/mol' && num !== null) {
+        num = Math.round((0.09148 * num + 2.152) * 100) / 100;
+        unit = '%';
+        converted++;
+      }
+      if (num === null) { rejects.push(['observations', rowNo, 'hba1c_not_numeric']); return; }
+      if (unit !== '%') { rejects.push(['observations', rowNo, 'hba1c_unknown_unit']); return; }
+      if (num < 2 || num > 25) { rejects.push(['observations', rowNo, 'hba1c_implausible']); return; }
+    }
+
+    if (unit === '[iU]/L') { unit = 'U/L'; respelled++; }
+    else if (code === '33914-3' && unit === 'mL/min') { unit = 'mL/min/{1.73_m2}'; respelled++; }
+    else if (code === '10834-0' && unit === 'g/L' && num !== null && num < 10) { unit = 'g/dL'; relabelled++; }
+
+    if (num !== null && unit) {
+      let uc = unitCounts.get(code);
+      if (!uc) { uc = new Map(); unitCounts.set(code, uc); }
+      uc.set(unit, (uc.get(unit) || 0) + 1);
+    }
+    if (num === null) { textRows++; keptCounts.observations++; return; }
+    obsStage.push([rowNo, p.pid, code, num, unit, dt + p.shift]);
+  });
+
+  const modalUnit = new Map();
+  for (const [code, uc] of unitCounts.entries()) {
+    let best = null, bestC = -1;
+    for (const [u, c] of uc.entries()) if (c > bestC) { best = u; bestC = c; }
+    modalUnit.set(code, best);
+  }
+
+  const obsByCode = new Map();
+  for (const [rowNo, pid, code, num, unit, sDate] of obsStage) {
+    const mu = modalUnit.get(code);
+    if (mu && unit !== mu) { rejects.push(['observations', rowNo, 'unit_mismatch']); continue; }
+    keptCounts.observations++;
+    let arr = obsByCode.get(code);
+    if (!arr) { arr = []; obsByCode.set(code, arr); }
+    arr.push({ pid, val: num, date: sDate });
+  }
+
+  // Report
+  const report = [];
+  for (const n of Object.keys(REQUIRED)) {
+    const rem = rejects.filter(r => r[0] === n).length;
+    report.push(`${n}: read ${rawTotals[n]}, kept ${keptCounts[n]}, removed ${rem}`);
+  }
+  const byReason = new Map();
+  for (const [f, , r] of rejects) { const k = `${f} / ${r}`; byReason.set(k, (byReason.get(k) || 0) + 1); }
+  for (const [k, c] of [...byReason.entries()].sort()) report.push(`  ${k}: ${c}`);
+  report.push(`HbA1c rows converted from mmol/mol: ${converted}`);
+  report.push(`Rows with a unit respelled: ${respelled}`);
+  report.push(`Globulin rows with a wrong unit label fixed: ${relabelled}`);
+  report.push(`Text results kept out of the output: ${textRows}`);
+
+  // Leak check over stored pseudonyms, codes, report, rejects
+  let leaks = 0;
+  for (const { pid } of validPatients.values()) if (rawIds.has(pid) || rawNames.has(pid)) leaks++;
+  const textOut = report.join('\n') + '\n' + rejects.map(r => r.join(',')).join('\n');
+  for (const id of rawIds) if (textOut.includes(id)) leaks++;
+
+  STORE = {
+    totalPatients: validPatients.size,
+    allPids: new Set([...validPatients.values()].map(v => v.pid)),
+    condByCode,
+    medByIng,
+    obsByCode,
+    report,
+    rejects,
+    leaks,
+    audit: [],
+  };
+
+  renderStatus();
+}
+
+function queryStore(params) {
+  const diag = (params.diagnosis || '').trim() || null;
+  const drug = (params.drug || '').trim().toLowerCase() || null;
+  const lab = (params.lab || '').trim() || null;
+  const minAge = params.min_age !== '' && params.min_age !== undefined ? Number(params.min_age) : null;
+  const above = params.above !== '' && params.above !== undefined ? Number(params.above) : null;
+  const below = params.below !== '' && params.below !== undefined ? Number(params.below) : null;
+  const afterDrug = !!params.after_drug;
+
+  if (!diag && !drug && !lab) return { error: 'Provide at least one of diagnosis, drug, or lab.' };
+  if ((minAge !== null || afterDrug) && !drug) return { error: 'min_age and after_drug need a drug' };
+  if ((above !== null || below !== null || afterDrug) && !lab) return { error: 'above, below and after_drug need a lab code' };
+
+  let matching = new Set(STORE.allPids);
+
+  if (diag) {
+    const cSet = STORE.condByCode.get(diag) || new Set();
+    matching = new Set([...matching].filter(p => cSet.has(p)));
+  }
+
+  // Merge all ingredients starting with drug prefix
+  let drugMap = null;
+  if (drug) {
+    drugMap = new Map();
+    for (const [ing, pMap] of STORE.medByIng.entries()) {
+      if (ing.startsWith(drug)) {
+        for (const [pid, info] of pMap.entries()) {
+          const prev = drugMap.get(pid);
+          if (!prev) drugMap.set(pid, { ...info });
+          else {
+            if (info.firstDate < prev.firstDate) prev.firstDate = info.firstDate;
+            if (info.minAge < prev.minAge) prev.minAge = info.minAge;
+          }
+        }
+      }
+    }
+    const reqAge = minAge !== null ? minAge : 0;
+    matching = new Set([...matching].filter(p => {
+      const info = drugMap.get(p);
+      return info && info.minAge >= reqAge;
+    }));
+  }
+
+  if (lab) {
+    const rows = STORE.obsByCode.get(lab) || [];
+    const labHits = new Set();
+    for (const r of rows) {
+      if (!matching.has(r.pid)) continue;
+      if (above !== null && !(r.val > above)) continue;
+      if (below !== null && !(r.val < below)) continue;
+      if (afterDrug) {
+        const info = drugMap.get(r.pid);
+        if (!info || !(r.date > info.firstDate)) continue;
+      }
+      labHits.add(r.pid);
+    }
+    matching = labHits;
+  }
+
+  const n = matching.size;
+  if (n < MIN_COUNT || (STORE.totalPatients - n > 0 && STORE.totalPatients - n < MIN_COUNT)) {
+    return { result: REFUSED, blocked: true };
+  }
+
+  // Differencing guard
+  const hashed = new Set([...matching].map(p => hash64(p, 99)));
+  for (const prev of STORE.audit) {
+    let diff = 0;
+    for (const x of hashed) if (!prev.has(x)) diff++;
+    for (const x of prev) if (!hashed.has(x)) diff++;
+    if (diff > 0 && diff < MIN_COUNT) return { result: REFUSED_DIFF, blocked: true };
+  }
+  const already = STORE.audit.some(prev => prev.size === hashed.size && [...hashed].every(x => prev.has(x)));
+  if (!already) STORE.audit.push(hashed);
+
+  return { result: n, blocked: false };
+}
+
+// --- Built-in 30-patient synthetic demo ---
+function makeFakeFile(name, text) {
+  return new File([text], name, { type: 'text/csv' });
+}
+
+async function loadBuiltInDemo() {
+  const ids = Array.from({ length: 30 }, (_, i) => `fake-${i}`);
+  const pRows = ['Id,BIRTHDATE,DEATHDATE,GENDER,RACE,ETHNICITY,SSN,FIRST,LAST,ADDRESS'];
+  ids.forEach((id, i) => pRows.push(`${id},1970-03-01,,F,white,nonhispanic,999-11-${1000+i},FakeFirst${i},FakeLast${i},${100+i} Evergreen Terrace`));
+  const cRows = ['START,STOP,PATIENT,CODE'];
+  ids.slice(0, 15).forEach(id => cRows.push(`2000-01-01,,${id},44054006`));
+  cRows.push(`2000-01-01,,${ids[0]},rare-code`);
+  ids.slice(0, 28).forEach(id => cRows.push(`2000-01-01,,${id},common-code`));
+  ids.slice(0, 15).forEach(id => cRows.push(`2000-01-01,,${id},diff-a`));
+  ids.slice(0, 14).forEach(id => cRows.push(`2000-01-01,,${id},diff-b`));
+  const mRows = ['START,STOP,PATIENT,CODE,DESCRIPTION'];
+  ids.slice(0, 15).forEach(id => mRows.push(`2005-01-01T23:30:00Z,,${id},860975,24 HR Metformin hydrochloride 500 MG Extended Release Oral Tablet`));
+  const oRows = ['DATE,PATIENT,CODE,VALUE,UNITS'];
+  ids.slice(0, 15).forEach(id => oRows.push(`2006-01-01T00:00:00Z,${id},4548-4,6.5,%`));
+  oRows.push(`2006-01-01,${ids[20]},4548-4,48,mg/dL`);
+  oRows.push(`2006-02-30,${ids[21]},4548-4,6.0,%`);
+  oRows.push(`2006-01-01,nobody,4548-4,6.0,%`);
+  oRows.push(`2006-01-01T00:00:00Z,${ids[0]},4548-4,6.5,%`);
+  oRows.push(`2006-01-01,${ids[22]},4548-4,48,mmol/mol`);
+
+  await ingestFiles({
+    'patients.csv': makeFakeFile('patients.csv', pRows.join('\n')),
+    'conditions.csv': makeFakeFile('conditions.csv', cRows.join('\n')),
+    'medications.csv': makeFakeFile('medications.csv', mRows.join('\n')),
+    'observations.csv': makeFakeFile('observations.csv', oRows.join('\n')),
+  });
+  el('datasetStatus').innerHTML = `Active dataset: <strong>30</strong> synthetic patients (built-in demo, 0 bytes uploaded).`;
+}
+
+async function runSelectedFolder() {
+  const files = el('folderInput').files;
+  if (!files || !files.length) {
+    el('datasetStatus').innerHTML = '<span class="blocked">Select a folder first.</span>';
+    return;
+  }
+  const map = {};
+  for (const f of files) {
+    if (['patients.csv', 'conditions.csv', 'medications.csv', 'observations.csv'].includes(f.name)) {
+      map[f.name] = f;
+    }
+  }
+  try {
+    const t0 = performance.now();
+    await ingestFiles(map);
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    el('datasetStatus').innerHTML = `<span class="ok">Loaded ${STORE.totalPatients.toLocaleString()} valid patients locally in ${sec}s (0 bytes uploaded).</span>`;
+    el('result').textContent = 'Folder loaded locally! Run a custom query below.';
+  } catch (err) {
+    el('datasetStatus').innerHTML = `<span class="blocked">${err.message}</span>`;
+  }
+}
+
+function renderStatus() {
+  el('diagList').innerHTML = [...STORE.condByCode.keys()].sort().slice(0, 50).map(v => `<option value="${v}">`).join('');
+  el('drugList').innerHTML = [...STORE.medByIng.keys()].sort().slice(0, 50).map(v => `<option value="${v}">`).join('');
+  el('labList').innerHTML = [...STORE.obsByCode.keys()].sort().slice(0, 50).map(v => `<option value="${v}">`).join('');
+  el('status-leaks').innerHTML = STORE.leaks === 0
+    ? '<span class="ok">PASS: 0 identifying values leaked across pseudonymised store, rejects, and report</span>'
+    : `<span class="blocked">FAIL: ${STORE.leaks} leak(s)</span>`;
+  el('rejects-body').innerHTML = STORE.rejects.slice(0, 100).map(r =>
+    `<tr><td>${r[0]}</td><td>${r[1]}</td><td><code>${r[2]}</code></td></tr>`
+  ).join('') || '<tr><td colspan="3" class="muted">No rejected rows.</td></tr>';
+  el('report-box').textContent = STORE.report.join('\n');
+}
 
 function updateCli() {
   const parts = ['python query.py'];
@@ -144,39 +649,8 @@ function updateCli() {
   el('cliPreview').textContent = parts.join(' ');
 }
 
-function renderStatus(s) {
-  el('datasetStatus').innerHTML = `Active dataset: <strong>${s.patients}</strong> valid patients loaded.`;
-  el('diagList').innerHTML = (s.options.diagnoses || []).map(v => `<option value="${v}">`).join('');
-  el('drugList').innerHTML = (s.options.drugs || []).map(v => `<option value="${v}">`).join('');
-  el('labList').innerHTML = (s.options.labs || []).map(v => `<option value="${v}">`).join('');
-  el('status-leaks').innerHTML = s.leaks_found === 0
-    ? '<span class="ok">PASS: 0 identifying values leaked across database, rejects.csv, and report.txt</span>'
-    : `<span class="blocked">FAIL: ${s.leaks_found} leak(s)</span>`;
-  el('rejects-body').innerHTML = (s.rejects || []).map(x =>
-    `<tr><td>${x.file}</td><td>${x.row_no}</td><td><code>${x.reason}</code></td></tr>`
-  ).join('') || '<tr><td colspan="3" class="muted">No rejected rows.</td></tr>';
-  el('report-box').textContent = (s.report || []).join('\n');
-}
-
-async function callQuery(params) {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== '' && v !== null && v !== undefined && v !== false) qs.set(k, v);
-  }
-  const r = await fetch('/api/query?' + qs.toString());
-  const data = await r.json();
-  const box = el('result');
-  if (data.error) {
-    box.innerHTML = `<span class="blocked">Error: ${data.error}</span>`;
-  } else if (data.blocked) {
-    box.innerHTML = `<span class="blocked">REFUSED: ${data.result}</span>`;
-  } else {
-    box.innerHTML = `<span class="ok">Count: ${data.result} patients</span>`;
-  }
-}
-
 function runForm() {
-  callQuery({
+  const data = queryStore({
     diagnosis: el('diagnosis').value,
     drug: el('drug').value,
     min_age: el('min_age').value,
@@ -185,6 +659,10 @@ function runForm() {
     below: el('below').value,
     after_drug: el('after_drug').checked,
   });
+  const box = el('result');
+  if (data.error) box.innerHTML = `<span class="blocked">Error: ${data.error}</span>`;
+  else if (data.blocked) box.innerHTML = `<span class="blocked">REFUSED: ${data.result}</span>`;
+  else box.innerHTML = `<span class="ok">Count: ${data.result} patients</span>`;
 }
 
 function preset(p) {
@@ -196,59 +674,16 @@ function preset(p) {
   el('below').value = p.below || '';
   el('after_drug').checked = !!p.after_drug;
   updateCli();
-  callQuery(p);
+  runForm();
 }
 
-async function uploadFolder() {
-  const files = el('folderInput').files;
-  if (!files || !files.length) {
-    el('datasetStatus').innerHTML = '<span class="blocked">Select a folder first.</span>';
-    return;
-  }
-  const needed = new Set(['patients.csv', 'conditions.csv', 'medications.csv', 'observations.csv']);
-  const payload = {};
-  let totalBytes = 0;
-  const isVercel = location.hostname.endsWith('.vercel.app');
-  for (const f of files) {
-    if (needed.has(f.name)) {
-      totalBytes += f.size;
-      if (isVercel && totalBytes > 4 * 1024 * 1024) {
-        el('datasetStatus').innerHTML = '<span class="blocked">Folder exceeds Vercel 4 MB upload limit. Run <code>python api/index.py --data FOLDER</code> locally for large datasets.</span>';
-        return;
-      }
-      payload[f.name] = await f.text();
-    }
-  }
-  el('datasetStatus').textContent = 'Running pipeline on selected folder...';
-  const r = await fetch('/api/upload', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files: payload }),
-  });
-  const data = await r.json();
-  if (!r.ok) {
-    el('datasetStatus').innerHTML = `<span class="blocked">${data.error}</span>`;
-    return;
-  }
-  renderStatus(data);
-  el('result').textContent = 'Folder ingested! Run a custom query below.';
-}
-
-async function resetDemo() {
-  const r = await fetch('/api/reset');
-  const data = await r.json();
-  renderStatus(data);
-  el('result').innerHTML = '<span class="ok">Audit log and 30-patient synthetic demo reset.</span>';
-}
-
-async function loadStatus() {
-  const r = await fetch('/api/status');
-  const s = await r.json();
-  renderStatus(s);
+function resetAudit() {
+  if (STORE) STORE.audit = [];
+  el('result').innerHTML = '<span class="ok">Audit log cleared.</span>';
 }
 
 updateCli();
-loadStatus();
+loadBuiltInDemo();
 </script>
 </body>
 </html>

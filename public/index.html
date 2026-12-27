@@ -208,11 +208,12 @@ async function uploadFolder() {
   const needed = new Set(['patients.csv', 'conditions.csv', 'medications.csv', 'observations.csv']);
   const payload = {};
   let totalBytes = 0;
+  const isVercel = location.hostname.endsWith('.vercel.app');
   for (const f of files) {
     if (needed.has(f.name)) {
       totalBytes += f.size;
-      if (totalBytes > 4 * 1024 * 1024) {
-        el('datasetStatus').innerHTML = '<span class="blocked">Folder exceeds Vercel 4 MB browser upload limit — use the CLI locally for large datasets.</span>';
+      if (isVercel && totalBytes > 4 * 1024 * 1024) {
+        el('datasetStatus').innerHTML = '<span class="blocked">Folder exceeds Vercel 4 MB upload limit. Run <code>python api/index.py --data FOLDER</code> locally for large datasets.</span>';
         return;
       }
       payload[f.name] = await f.text();

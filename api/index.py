@@ -478,6 +478,42 @@ class handler(BaseHTTPRequestHandler):
         else:
             self._send(404, {"error": "Unknown endpoint"})
 
+
+def run_local(port=8000, data_dir=None):
+    global DATA_DIR
+    from http.server import ThreadingHTTPServer
+
+    if data_dir:
+        DATA_DIR = Path(data_dir)
+        _run_pipeline(DATA_DIR)
+
+    public_index = Path(__file__).resolve().parent.parent / "public" / "index.html"
+
+    class LocalHandler(handler):
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                body = public_index.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+    print(f"Serving Mini Clinical Data Platform at http://127.0.0.1:{port}")
+    ThreadingHTTPServer(("127.0.0.1", port), LocalHandler).serve_forever()
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser(description="Run the web UI locally without Vercel's 4 MB upload limit.")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--data", type=Path, help="Optional local CSV folder to pre-load")
+    args = p.parse_args()
+    run_local(args.port, args.data)
+
     def do_POST(self):
         parsed = urlparse(self.path)
         if parsed.path.endswith("/upload"):
@@ -490,3 +526,39 @@ class handler(BaseHTTPRequestHandler):
             code, resp = handle_upload(payload)
             return self._send(code, resp)
         self._send(404, {"error": "Unknown endpoint"})
+
+
+def run_local(port=8000, data_dir=None):
+    global DATA_DIR
+    from http.server import ThreadingHTTPServer
+
+    if data_dir:
+        DATA_DIR = Path(data_dir)
+        _run_pipeline(DATA_DIR)
+
+    public_index = Path(__file__).resolve().parent.parent / "public" / "index.html"
+
+    class LocalHandler(handler):
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                body = public_index.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+    print(f"Serving Mini Clinical Data Platform at http://127.0.0.1:{port}")
+    ThreadingHTTPServer(("127.0.0.1", port), LocalHandler).serve_forever()
+
+
+if __name__ == "__main__":
+    import argparse
+    p = argparse.ArgumentParser(description="Run the web UI locally without Vercel's 4 MB upload limit.")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--data", type=Path, help="Optional local CSV folder to pre-load")
+    args = p.parse_args()
+    run_local(args.port, args.data)
